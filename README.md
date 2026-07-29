@@ -88,17 +88,58 @@ The observer frame is:
 
 - `x_sky`: image horizontal direction.
 - `y_sky`: image vertical/up direction.
-- `z_los`: line-of-sight direction.
+- `z_los`: line-of-sight direction; positive points toward the observer.
 
-Angles are applied as follows:
+With every angle set to zero, model and observer coordinates are identical:
+`+x_model` points right, `+y_model` points up, and `+z_model` points toward the
+observer. Angles are then applied as follows:
 
 - `inclination_deg=0`: the original model `+z` axis is along the line of sight.
 - `inclination_deg=90`: the original model `+z` axis is in the plane of the sky.
 - `position_angle_deg`: rotation about `z_los`. At an inclination of 90 degrees,
-  PA=0 places the model `+z` axis along `+y_sky` (up).
+  PA=0 places the model `+z` axis along `+y_sky` (up), and PA=90 places it
+  along `+x_sky` (right). Positive PA runs from image-up toward image-right.
 - `viewing_angle_deg`: rotation about observer-frame `+y_sky`.
 - `misalignment_angle_deg`: internal poloidal-field tilt used by the magnetic
   model; it is not an observer rotation.
+
+The model-to-observer rotation order is:
+
+```text
+R_observer = Ry_sky(viewing_angle)
+             @ Rz_los(-position_angle)
+             @ Rx_model(-inclination)
+```
+
+Positive inclination moves the original model `+z` axis toward `+y_sky` when
+PA and viewing angle are zero. Negative inclination moves it toward
+`-y_sky`.
+
+### Misalignment and inclination degeneracy
+
+`B_field_plot_polaris_style` applies `misalignment_angle_deg` to the poloidal
+field internally about the model x axis. With `position_angle_deg=0` and
+`viewing_angle_deg=0`, positive misalignment and positive inclination act in
+the same rotational direction on the poloidal component. For a purely
+poloidal model (`ratio=0`), the observable poloidal tilt is therefore:
+
+```text
+effective_poloidal_tilt = misalignment_angle_deg + inclination_deg
+```
+
+For example, these configurations produce the same polarization map up to
+floating-point error when the density is spherically symmetric:
+
+```text
+misalignment=30 deg, inclination=60 deg
+misalignment= 0 deg, inclination=90 deg
+```
+
+This degeneracy generally does not hold when `ratio > 0`. In the current
+POLARIS-style implementation, misalignment tilts only the poloidal component,
+while inclination rotates the complete poloidal+toroidal field into the
+observer frame. Polarization position angles also have the usual 180-degree
+ambiguity.
 
 ## Magnetic-field parameters
 
@@ -132,7 +173,9 @@ Each saved NPZ contains:
 - `polarization_fraction`
 - `PA_E`, `PA_B` in radians
 - `x_sky`, `y_sky` in au
-- `ratio`, `q`, `viewing_angle_deg`, and `plot_half_size_au`
+- `ratio`, `q`, `inclination_deg`, `position_angle_deg`,
+  `viewing_angle_deg`, `misalignment_angle_deg`, and `plot_half_size_au`
+- `coordinate_convention`, currently `x_right_y_up_z_toward_observer`
 
 The NPZ keeps the complete numerical map even when `plot_half_size_au` crops the
 displayed PNG.

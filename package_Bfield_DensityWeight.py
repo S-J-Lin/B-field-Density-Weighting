@@ -84,7 +84,9 @@ def rotation_matrix(
 ) -> np.ndarray:
     """Construct a rotation matrix from model frame to observer frame.
 
-    Conventions adopted here:
+    Model-to-observer conventions adopted here:
+    - with all angles zero, +x_model -> +x_sky (right),
+      +y_model -> +y_sky (up), and +z_model -> +z_los (toward observer);
     - inclination = 0 deg: original +z points along the line of sight;
     - inclination = 90 deg: original +z lies in the plane of the sky;
     - position_angle follows the astronomical image convention: PA = 0 deg
@@ -94,31 +96,34 @@ def rotation_matrix(
       changing the viewing azimuth in the x_sky-z_los plane.
 
     The matrix is applied as:
-        coords_obs = Ry_sky(viewing_angle) @ Rz_los(90 deg - position_angle)
-                     @ Ry(inclination) @ coords_model
+        coords_obs = Ry_sky(viewing_angle) @ Rz_los(-position_angle)
+                     @ Rx_model(-inclination) @ coords_model
     """
 
     inc = np.deg2rad(inclination_deg)
-    # Convert astronomical PA (zero at +y, increasing toward +x) to the
-    # mathematical rotation angle (zero at +x, increasing toward +y).
-    pa = np.deg2rad(90.0 - position_angle_deg)
+    pa = np.deg2rad(position_angle_deg)
     view = np.deg2rad(viewing_angle_deg)
     cos_i, sin_i = np.cos(inc), np.sin(inc)
     cos_pa, sin_pa = np.cos(pa), np.sin(pa)
     cos_view, sin_view = np.cos(view), np.sin(view)
 
-    ry = np.array(
+    # Active rotation about +x_model by -inclination. This keeps all-zero
+    # angles equal to the identity and sends +z_model toward +y_sky as the
+    # inclination increases from 0 to 90 degrees.
+    rx_inclination = np.array(
         [
-            [np.cos(inc), 0.0, np.sin(inc)],
-            [0.0, 1.0, 0.0],
-            [-np.sin(inc), 0.0, np.cos(inc)],
+            [1.0, 0.0, 0.0],
+            [0.0, cos_i, sin_i],
+            [0.0, -sin_i, cos_i],
         ],
         dtype=np.float32,
     )
-    rz = np.array(
+    # Astronomical PA: positive angles rotate +y_sky toward +x_sky, which is
+    # an active mathematical rotation of -PA about +z_los.
+    rz_los = np.array(
         [
-            [np.cos(pa), -np.sin(pa), 0.0],
-            [np.sin(pa), np.cos(pa), 0.0],
+            [cos_pa, sin_pa, 0.0],
+            [-sin_pa, cos_pa, 0.0],
             [0.0, 0.0, 1.0],
         ],
         dtype=np.float32,
@@ -131,7 +136,7 @@ def rotation_matrix(
         ],
         dtype=np.float32,
     )
-    return ry_sky @ rz @ ry
+    return ry_sky @ rz_los @ rx_inclination
 
 
 def rotate_coordinates(x: np.ndarray, y: np.ndarray, z: np.ndarray, matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -366,9 +371,11 @@ def plot_polarization_map(I: np.ndarray, Q: np.ndarray, U: np.ndarray, PA_B: np.
 
     ax.set_title(
         f"i={config.inclination_deg:.0f}°, "
+        f"PA={config.position_angle_deg:.0f}°, "
         f"view={config.viewing_angle_deg:g}°, "
-        f"torus_r={config.torus_r_distance:g} au, misalign = {config.misalignment_angle_deg:g}°, \n"
-        f"ratio={config.ratio:g}, q={config.q:g}, display ±{plot_half_size:g} au"
+        f"misalign={config.misalignment_angle_deg:g}°\n"
+        f"torus={config.torus_r_distance:g} au, ratio={config.ratio:g}, "
+        f"q={config.q:g}, display ±{plot_half_size:g} au"
     )
     ax.set_xlabel("x_sky [au]")
     ax.set_ylabel("y_sky [au]")
@@ -387,7 +394,7 @@ def save_outputs(I: np.ndarray, Q: np.ndarray, U: np.ndarray, P: np.ndarray, pol
     view_tag = f"{config.viewing_angle_deg:03.1f}"
     plot_half_size = config.map_half_size_au if config.plot_half_size_au is None else config.plot_half_size_au
     zoom_tag = f"{plot_half_size:.1f}"
-    stem = f"Bfield_torus_{config.torus_r_distance:03.0f}_misalign_{config.misalignment_angle_deg:03.0f}_ratio{ratio_tag}_q{q_tag}_i{config.inclination_deg:03.0f}_view{view_tag}_zoom{zoom_tag}au"
+    stem = f"Bfield_torus_{config.torus_r_distance:03.0f}_misalign_{config.misalignment_angle_deg:03.0f}_ratio{ratio_tag}_q{q_tag}_i{config.inclination_deg:03.0f}_pa{config.position_angle_deg:03.0f}_view{view_tag}_zoom{zoom_tag}au"
     out_dir = Path(config.output_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     npz_path = out_dir / f"{stem}.npz"
@@ -405,8 +412,12 @@ def save_outputs(I: np.ndarray, Q: np.ndarray, U: np.ndarray, P: np.ndarray, pol
         y_sky=y_sky,
         ratio=np.float32(config.ratio),
         q=np.float32(config.q),
+        inclination_deg=np.float32(config.inclination_deg),
+        position_angle_deg=np.float32(config.position_angle_deg),
         viewing_angle_deg=np.float32(config.viewing_angle_deg),
+        misalignment_angle_deg=np.float32(config.misalignment_angle_deg),
         plot_half_size_au=np.float32(plot_half_size),
+        coordinate_convention=np.array("x_right_y_up_z_toward_observer"),
     )
     plot_polarization_map(I, Q, U, PA_B, x_sky, y_sky, config, png_path)
     return npz_path, png_path
@@ -416,8 +427,17 @@ def run_diagnostics(config: ModelConfig) -> None:
     """Run three lightweight checks for the Stokes convention."""
     print("Running diagnostic checks...")
 
-    # Observer rotation convention: for an edge-on model, PA=0 puts model +z
-    # upward (+y_sky), while PA=90 puts it rightward (+x_sky).
+    # All-zero angles are exactly the identity: model x is image-right, model y
+    # is image-up, and model z is +LOS (toward the observer).
+    basis = np.eye(3, dtype=np.float32)
+    zero_rotation = rotation_matrix(0.0, 0.0, 0.0)
+    assert np.allclose(zero_rotation, basis, atol=1e-7)
+    assert np.allclose(zero_rotation @ basis[:, 0], [1.0, 0.0, 0.0], atol=1e-7)
+    assert np.allclose(zero_rotation @ basis[:, 1], [0.0, 1.0, 0.0], atol=1e-7)
+    assert np.allclose(zero_rotation @ basis[:, 2], [0.0, 0.0, 1.0], atol=1e-7)
+
+    # For an edge-on model, PA=0 puts model +z upward (+y_sky), while PA=90
+    # puts it rightward (+x_sky).
     z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float32)
     projected_pa0 = rotation_matrix(90.0, 0.0) @ z_axis
     projected_pa90 = rotation_matrix(90.0, 90.0) @ z_axis
