@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shangjing-bfield-tools"
+version = "0.1.0"
+description = "Magnetic-field and density-weighted polarization tools"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.20", "matplotlib>=3.5"]
+
+[tool.setuptools]
+py-modules = ["package_Bfield", "package_Bfield_DensityWeight"]
