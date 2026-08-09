@@ -1,5 +1,14 @@
 # Simplified thermal-dust radiative transfer
 
+> **Testing-stage warning:** This implementation is still under validation and
+> does not yet reproduce every part of the physical treatment used by a full
+> radiative-transfer code. In current comparisons with POLARIS, some fitted
+> parameter values differ by approximately 20–40%. The size and direction of
+> the discrepancy depend on the model and configuration, so this range must not
+> be interpreted as a universal error bar. Use the implementation for testing
+> and rapid model exploration, and validate scientific results against POLARIS
+> or another full radiative-transfer calculation.
+
 `package_Bfield_DensityWeight.py` provides three integration modes while using
 the same density, magnetic field, and viewing transformations.
 

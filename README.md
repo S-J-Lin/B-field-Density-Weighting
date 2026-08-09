@@ -76,15 +76,111 @@ config.magnetic_field_model = "polaris_aligned"    # common field axis
 config.magnetic_field_model = "hourglass_aligned"  # common field axis
 ```
 
-For the hourglass model:
+### POLARIS-style power-law poloidal model
+
+The POLARIS-related models (`polaris_style` and `polaris_aligned`) use the
+historically named `torus_r_distance`. In the implementation this parameter is
+the poloidal field-line curvature scale, not the outer radius of a region that
+contains toroidal field. Its radius-dependent value is
+
+```math
+R_{\rm pol}(r) = R_{\rm torus}
+\left(\frac{r}{r_0}\right)^q,
+\qquad
+r = \sqrt{x'^2+y'^2+z'^2},
+\qquad
+R_{\rm cyl}=\sqrt{x'^2+y'^2}.
+```
+
+Here `R_torus = torus_r_distance`, `r0 = magnetic_reference_radius_au`, and
+`q` controls how the curvature scale changes with spherical radius. The local
+poloidal angle used by the code is
+
+```math
+\theta =
+\begin{cases}
+\operatorname{atan2}(z', R_{\rm pol}-R_{\rm cyl}),
+    & R_{\rm cyl}>R_{\rm pol},\\
+\operatorname{atan2}(z', R_{\rm cyl}-R_{\rm pol}),
+    & R_{\rm cyl}\le R_{\rm pol},
+\end{cases}
+```
+
+with
+
+```math
+\mathbf B_{\rm pol}' = B_0
+\left(-\sin\theta\frac{x'}{R_{\rm cyl}},
+      -\sin\theta\frac{y'}{R_{\rm cyl}},
+       \cos\theta\right).
+```
+
+### Hourglass poloidal model
+
+The hourglass models replace only the poloidal component with
+
+```math
+\mathbf B_{\rm HG}' = B_0
+\left(\alpha x'z'e^{-\alpha z'^2},
+      \alpha y'z'e^{-\alpha z'^2},
+      1\right).
+```
+
+The configured `hourglass_alpha_cm2` is converted internally from `cm^-2` to
+`au^-2`. If `hourglass_core_radius_au` is finite, the code uses the hourglass
+formula inside that spherical radius and the uniform poloidal field
+`B_pol' = B0 (0, 0, 1)` outside it.
 
 ```python
 config.hourglass_alpha_cm2 = 1.0e-33
 config.hourglass_core_radius_au = 9282.0  # np.inf applies it everywhere
 ```
 
-`ratio` controls the toroidal-to-poloidal amplitude. `anti_rotate=True`
-reverses only the toroidal handedness.
+### Shared toroidal component
+
+Both poloidal families add the same toroidal component:
+
+```math
+\mathbf B_{\rm tor} = B_0\,f_{\rm tor}
+\left(-\sin\phi,\cos\phi,0\right)\,s(z),
+```
+
+where `f_tor = ratio`, `phi = atan2(y,x)`, and the midplane sign is
+`s(z)=+1` for `z>=0` and `s(z)=-1` for `z<0`. In the misaligned models this
+toroidal component and its flip plane use the original model `z` axis. In the
+aligned models they use the shared rotated axis (`z_rot`).
+
+`anti_rotate=True` reverses only this toroidal component; it does not reverse
+or otherwise change the poloidal field.
+
+### Aligned versus misaligned parameters
+
+The distinction concerns the relationship between the poloidal and toroidal
+axes, not whether the final model is viewed at an inclination.
+
+| Model | Axis geometry | MCMC-varying magnetic/view parameters |
+|---|---|---|
+| `polaris_style` | Poloidal axis tilted by `misalignment_angle_deg`; toroidal axis remains original `+z` | `torus_r_distance`, `ratio`, `misalignment_angle_deg`, `q`, observer `inclination_deg`, observer `viewing_angle_deg` |
+| `hourglass` | Hourglass poloidal axis tilted by `misalignment_angle_deg`; toroidal axis remains original `+z` | `log10(hourglass_alpha_cm2)`, `ratio`, `misalignment_angle_deg`, observer `inclination_deg`, observer `viewing_angle_deg` |
+| `polaris_aligned` | Poloidal and toroidal components share the axis set by `field_inclination_deg` | `torus_r_distance`, `ratio`, `field_inclination_deg`, `q` |
+| `hourglass_aligned` | Hourglass poloidal and toroidal components share the axis set by `field_inclination_deg` | `log10(hourglass_alpha_cm2)`, `ratio`, `field_inclination_deg` |
+
+For the aligned models, `misalignment_angle_deg` is fixed to zero and no
+physical-phi solution is needed. In the current aligned MCMC scripts the
+observer orientation is fixed separately while `field_inclination_deg` is
+fitted. In the misaligned scripts, `inclination_deg` and `viewing_angle_deg`
+describe the observer transformation of the complete model. These two
+inclination parameters must not be treated as interchangeable.
+
+Example parameters:
+
+```python
+config.torus_r_distance = 100.0
+config.magnetic_reference_radius_au = 70.0
+config.ratio = 0.7
+config.q = 1.02
+config.misalignment_angle_deg = 30.0
+```
 
 ## Density and temperature
 
@@ -112,6 +208,14 @@ results = dw.compute_polarization_maps(config, temperature_cube=temperature)
 ```
 
 ## Transfer modes
+
+> **Testing-stage warning:** The radiative-transfer approximation is still
+> being validated and should not be treated as a fully realistic or fully
+> POLARIS-equivalent calculation. In current comparisons with POLARIS, some
+> fitted parameter values differ by approximately 20–40%. The discrepancy is
+> model- and configuration-dependent; it is not a universal uncertainty bound.
+> Results should therefore be checked against a full radiative-transfer model
+> before physical interpretation or publication.
 
 ```python
 config.radiative_transfer_mode = "density_weighted"  # historical rho weighting
