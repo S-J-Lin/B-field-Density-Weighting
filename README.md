@@ -99,9 +99,9 @@ poloidal angle used by the code is
 ```math
 \theta =
 \begin{cases}
-\operatorname{atan2}(z', R_{\rm pol}-R_{\rm cyl}),
+\mathrm{atan2}(z', R_{\rm pol}-R_{\rm cyl}),
     & R_{\rm cyl}>R_{\rm pol},\\
-\operatorname{atan2}(z', R_{\rm cyl}-R_{\rm pol}),
+\mathrm{atan2}(z', R_{\rm cyl}-R_{\rm pol}),
     & R_{\rm cyl}\le R_{\rm pol},
 \end{cases}
 ```
