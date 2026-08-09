@@ -7,7 +7,12 @@ name = "shangjing-bfield-tools"
 version = "0.1.0"
 description = "Magnetic-field and density-weighted polarization tools"
 requires-python = ">=3.9"
-dependencies = ["numpy>=1.20", "matplotlib>=3.5"]
+dependencies = [
+    "numpy>=1.20",
+    "matplotlib>=3.5",
+    "scipy>=1.7",
+    "astropy>=5.0",
+]
 
 [tool.setuptools]
 py-modules = ["package_Bfield", "package_Bfield_DensityWeight"]
