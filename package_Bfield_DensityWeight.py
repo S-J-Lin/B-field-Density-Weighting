@@ -64,6 +64,15 @@ class ModelConfig:
     density_cavity_factor: float = 0.33
     density_cavity_xi: float = 1.12
     density_cavity_z0_au: float = 1.0
+    # HH211 flattened power-law density:
+    # rho(r,theta) = rho0 * (r/r0)**p * sin(theta)**f.
+    # The published rho0 is treated as an H2 number density and converted to
+    # mass density (g cm^-3) for compatibility with the thermal-transfer code.
+    density_flatten_reference_number_cm3: float = 6.2e8
+    density_flatten_reference_radius_au: float = 20.0
+    density_flatten_power_index: float = -1.5
+    density_flatten_factor_index: float = 1.0
+    density_flatten_mean_molecular_weight: float = 2.8
     density_inclination_deg: Optional[float] = None
     density_position_angle_deg: Optional[float] = None
     density_viewing_angle_deg: Optional[float] = None
@@ -474,9 +483,78 @@ def cavity_mask(x: np.ndarray, y: np.ndarray, z: np.ndarray, parameters: ModelCo
     )
 
 
+def flattened_power_law_density(
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
+    parameters: ModelConfig,
+) -> np.ndarray:
+    """Return the HH211 flattened power-law mass density in g cm^-3.
+
+    The intrinsic formula is
+
+    ``rho = rho0 * (r/r0)**p * sin(theta)**f``,
+
+    where ``theta=acos(z/r)``. ``rho0`` is configured as an H2 number density
+    in cm^-3 and converted with ``rho0_mass = n0 * mu * m_H`` so this model can
+    be used safely by the existing opacity and Planck-emission calculations.
+    """
+    x, y, z = np.broadcast_arrays(
+        np.asarray(x, dtype=float),
+        np.asarray(y, dtype=float),
+        np.asarray(z, dtype=float),
+    )
+    r_au = np.sqrt(x*x + y*y + z*z)
+    active = (
+        np.isfinite(r_au)
+        & (r_au >= float(parameters.density_inner_radius_au))
+        & (r_au <= float(parameters.density_outer_radius_au))
+        & (r_au > 0.0)
+    )
+    rho = np.zeros(r_au.shape, dtype=float)
+    if not np.any(active):
+        return rho.astype(np.float32)
+
+    n0 = float(parameters.density_flatten_reference_number_cm3)
+    r0_au = float(parameters.density_flatten_reference_radius_au)
+    power_index = float(parameters.density_flatten_power_index)
+    factor_index = float(parameters.density_flatten_factor_index)
+    mean_molecular_weight = float(parameters.density_flatten_mean_molecular_weight)
+    values = (n0, r0_au, power_index, factor_index, mean_molecular_weight)
+    if not all(np.isfinite(value) for value in values):
+        raise ValueError("all flattened-density parameters must be finite")
+    if n0 < 0.0 or r0_au <= 0.0 or mean_molecular_weight <= 0.0:
+        raise ValueError(
+            "flattened density requires n0>=0, r0>0, and mean molecular weight>0"
+        )
+
+    radius = r_au[active]
+    cos_theta = np.clip(z[active] / radius, -1.0, 1.0)
+    sin_theta = np.sqrt(np.maximum(0.0, 1.0 - cos_theta*cos_theta))
+    hydrogen_mass_g = 1.6735575e-24
+    rho0_g_cm3 = n0 * mean_molecular_weight * hydrogen_mass_g
+    local_rho = (
+        rho0_g_cm3
+        * (radius / r0_au) ** power_index
+        * sin_theta ** factor_index
+    )
+    local_rho[~np.isfinite(local_rho) | (local_rho < 0.0)] = 0.0
+    rho[active] = local_rho
+    return rho.astype(np.float32)
+
+
 def total_density(x: np.ndarray, y: np.ndarray, z: np.ndarray, parameters: ModelConfig) -> np.ndarray:
-    """Return the Ulrich envelope with the optional bipolar cavity."""
-    rho = ulrich_density(x, y, z, parameters)
+    """Return the selected intrinsic density model in g cm^-3."""
+    model_name = parameters.density_model.strip().lower()
+    if model_name == "ulrich":
+        rho = ulrich_density(x, y, z, parameters)
+    elif model_name in {"flattened_power_law", "flatten", "hh211"}:
+        return flattened_power_law_density(x, y, z, parameters)
+    else:
+        raise ValueError(
+            "density_model must be 'ulrich' or 'flattened_power_law'; "
+            f"received {parameters.density_model!r}"
+        )
     if parameters.density_cavity_enabled:
         if not 0.0 <= parameters.density_cavity_factor <= 1.0:
             raise ValueError("density_cavity_factor must lie in [0, 1]")
@@ -815,8 +893,6 @@ def compute_polarization_maps(
     x_density, y_density, z_density = build_density_coordinates(
         x_sky, y_sky, z_los, config
     )
-    if config.density_model.strip().lower() != "ulrich":
-        raise ValueError("density_model must be 'ulrich'")
     rho = total_density(x_density, y_density, z_density, config)
     Bx_model, By_model, Bz_model = evaluate_magnetic_field((x_model, y_model, z_model), config)
 
@@ -1904,10 +1980,21 @@ def save_outputs(I: np.ndarray, Q: np.ndarray, U: np.ndarray, P: np.ndarray, pol
         stem = f"Bfield_torus{aligned_tag}_{config.torus_r_distance:03.0f}_{geometry_tag}_ratio{ratio_tag}_q{q_tag}{field_inclination_tag}_obsi{config.inclination_deg:03.0f}_view{view_tag}_zoom{zoom_tag}au"
     frequency_hz = resolve_observing_frequency_hz(config)
     wavelength_mm = (LIGHT_SPEED_CGS / 100.0) / frequency_hz * 1.0e3
+    density_model_name = config.density_model.strip().lower()
+    if density_model_name == "ulrich":
+        density_tag = (
+            f"_rhoUlrich_Rc{config.density_centrifugal_radius_au:g}"
+            f"_cav{int(config.density_cavity_enabled)}"
+        )
+    else:
+        density_tag = (
+            f"_rhoFlatten_n0{config.density_flatten_reference_number_cm3:g}"
+            f"_r0{config.density_flatten_reference_radius_au:g}"
+            f"_p{config.density_flatten_power_index:g}"
+            f"_f{config.density_flatten_factor_index:g}"
+        )
     matching_tag = (
-        f"_Rc{config.density_centrifugal_radius_au:g}"
-        f"_cav{int(config.density_cavity_enabled)}"
-        f"_lam{wavelength_mm:g}mm"
+        density_tag + f"_lam{wavelength_mm:g}mm"
         f"_T{config.temperature_profile}"
         f"_T0{config.temperature_reference_k:g}"
         f"_r0{config.temperature_reference_radius_au:g}"
@@ -1945,6 +2032,17 @@ def save_outputs(I: np.ndarray, Q: np.ndarray, U: np.ndarray, P: np.ndarray, pol
         density_cavity_factor=np.float32(config.density_cavity_factor),
         density_cavity_xi=np.float32(config.density_cavity_xi),
         density_cavity_z0_au=np.float32(config.density_cavity_z0_au),
+        density_flatten_reference_number_cm3=np.float64(
+            config.density_flatten_reference_number_cm3
+        ),
+        density_flatten_reference_radius_au=np.float64(
+            config.density_flatten_reference_radius_au
+        ),
+        density_flatten_power_index=np.float64(config.density_flatten_power_index),
+        density_flatten_factor_index=np.float64(config.density_flatten_factor_index),
+        density_flatten_mean_molecular_weight=np.float64(
+            config.density_flatten_mean_molecular_weight
+        ),
         density_inclination_deg=np.float32(
             config.inclination_deg if config.density_inclination_deg is None
             else config.density_inclination_deg

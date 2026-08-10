@@ -201,6 +201,47 @@ config.density_position_angle_deg = None
 config.density_viewing_angle_deg = None
 ```
 
+### HH211 flattened power-law density
+
+Select the HH211-style density with:
+
+```python
+config.density_model = "flattened_power_law"  # aliases: "flatten", "hh211"
+```
+
+The implemented intrinsic profile is
+
+```math
+\rho(r,\theta)=\rho_0
+\left(\frac{r}{r_0}\right)^p
+\sin^f\!\theta.
+```
+
+The reference value is configured as an H2 number density `n0` in `cm^-3` and
+converted internally to the mass density required by the thermal-transfer code:
+
+```math
+\rho_0=n_0\,\mu\,m_{\rm H}.
+```
+
+The HH211 parameters supplied with this implementation are:
+
+```python
+config.density_inner_radius_au = 0.1
+config.density_outer_radius_au = 1881.0
+config.density_flatten_reference_number_cm3 = 6.2e8
+config.density_flatten_reference_radius_au = 20.0
+config.density_flatten_power_index = -1.5
+config.density_flatten_factor_index = 1.0
+config.density_flatten_mean_molecular_weight = 2.8
+config.density_cavity_enabled = False
+```
+
+At `r=r0` in the equatorial plane, these values give
+`rho0 = 2.905296e-15 g cm^-3`. The profile is zero outside the configured
+inner/outer boundaries. Magnetic-field selection is independent of density
+selection, so this density can be combined with any of the four field models.
+
 A supplied temperature cube must have shape `(nx, ny, n_los)`:
 
 ```python
