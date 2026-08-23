@@ -3,7 +3,8 @@
 This script builds a regular observer-frame image grid, inverse-rotates every
 observer-frame voxel into the original model frame, evaluates a density field and
 an existing magnetic-field model, rotates the magnetic field into the observer
-frame, and integrates density-weighted Stokes parameters along the line of sight.
+frame, and integrates density-weighted or simplified thermal-transfer Stokes
+parameters along the line of sight.
 
 The magnetic-field model is imported from package_Bfield and evaluated through a
 small compatibility wrapper so the rest of the script does not depend on the
@@ -13,12 +14,17 @@ exact function signature.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 
+from astroplot.polarization import plot_polarization_vectors
+from astroplot.stokes import plot_stokes_product
+from astroplot.style import subplots as astro_subplots
+from astroplot.utils import image_extent, save_figure
 from package_Bfield import B_field
 
 
@@ -106,8 +112,9 @@ class ModelConfig:
     intrinsic_polarization_fraction: float = 1
     use_cos2_gamma: bool = True
     # Stokes integration mode: "density_weighted" preserves the historical
-    # approximation, "thin" adds thermal emissivity, and "scalar" adds a
-    # common scalar optical-depth attenuation to I, Q, and U.
+    # approximation, "thin"/"rt_weighted" add optically thin thermal
+    # emissivity, "scalar" adds common extinction, and "linear_rt" adds the
+    # POLARIS-like linear dichroic I<->Q/U terms without Stokes V.
     radiative_transfer_mode: str = "thin"
     # Active POLARIS detector uses its single wavelength bin at lambda_min=1 mm.
     # wavelength is optional for backward compatibility; when both are set they
@@ -128,8 +135,12 @@ class ModelConfig:
     temperature_cube: Optional[np.ndarray] = None
     kappa_I_cm2_g: float = 1.0
     kappa_P_cm2_g: float = 1.0
-    # Scalar extinction for Stage 2. None uses kappa_I_cm2_g.
+    # Scalar extinction. None uses kappa_I_cm2_g.
     kappa_ext_cm2_g: Optional[float] = None
+    # Linear dichroic extinction opacity. None uses kappa_P_cm2_g.  The local
+    # coefficient is additionally reduced by p0*f_align*sin(gamma)^2, matching
+    # the same effective aligned-grain fraction used by polarized emission.
+    kappa_P_ext_cm2_g: Optional[float] = None
     p0: Optional[float] = None
     f_align: float = 1.0
     # Optional post-integration operations. All are applied to I/Q/U, never PA.
@@ -157,17 +168,40 @@ class ModelConfig:
     output_dir: str = "/Users/shang-jing/Documents/Study/Python_Package/Bfield_DensityWeight_Output"
 
 
+@dataclass(frozen=True)
+class PreparedPolarizationContext:
+    """Read-only MCMC invariants for repeated polarization evaluations.
+
+    The context contains only quantities that are independent of the magnetic
+    geometry parameters and RT coefficients.  A configuration signature is
+    checked on every use so a context cannot silently be reused after changing
+    observer geometry, density, temperature, wavelength, or grid sampling.
+    """
+
+    signature: tuple
+    x_sky: np.ndarray
+    y_sky: np.ndarray
+    z_los: np.ndarray
+    x_model: np.ndarray
+    y_model: np.ndarray
+    z_model: np.ndarray
+    rho: np.ndarray
+    valid_density: np.ndarray
+    observer_matrix: np.ndarray
+    bnu: Optional[np.ndarray]
+    ds_au: float
+
+
 AU_IN_CM = 1.495978707e13
 PLANCK_H_CGS = 6.62607015e-27
 LIGHT_SPEED_CGS = 2.99792458e10
 BOLTZMANN_CGS = 1.380649e-16
 
-# Stage 3 is intentionally documentation-only in this package. POLARIS evolves
-# S=(I,Q,U,V)^T with dS/ds=j-KS, where K contains scalar extinction, linear
-# dichroism coupling I<->Q/U, and circular/birefringent coupling Q/U<->V.
-# Implementing it correctly requires polarized dust coefficients and a matrix
-# ODE/exponential solver; the Stage-2 scalar attenuation below must not be
-# presented as equivalent to that full propagation matrix.
+# Full POLARIS evolves S=(I,Q,U,V)^T with dS/ds=j-KS. ``linear_rt`` implements
+# only the analytic I/Q/U thermal subset with scalar and linear dichroic
+# extinction. Circular/birefringent Q/U/V conversion and scattering remain
+# deliberately unimplemented, so this description still records the boundary
+# between the fast fitting approximation and the complete POLARIS matrix.
 FULL_STOKES_STAGE3_DESCRIPTION = "dS/ds = j - K S for S=(I,Q,U,V), including dichroic and circular coupling"
 
 
@@ -711,11 +745,16 @@ def _temperature_on_grid(
 
 def _validate_transfer_config(config: ModelConfig) -> str:
     mode = config.radiative_transfer_mode.strip().lower()
-    aliases = {"optically_thin": "thin", "density": "density_weighted"}
+    aliases = {
+        "optically_thin": "thin",
+        "rt_weighted": "thin",
+        "density": "density_weighted",
+    }
     mode = aliases.get(mode, mode)
-    if mode not in {"density_weighted", "thin", "scalar"}:
+    if mode not in {"density_weighted", "thin", "scalar", "linear_rt"}:
         raise ValueError(
-            "radiative_transfer_mode must be 'density_weighted', 'thin', or 'scalar'"
+            "radiative_transfer_mode must be 'density_weighted', 'thin', "
+            "'rt_weighted', 'scalar', or 'linear_rt'"
         )
     for name, value in (
         ("kappa_I_cm2_g", config.kappa_I_cm2_g),
@@ -732,7 +771,219 @@ def _validate_transfer_config(config: ModelConfig) -> str:
     kappa_ext = config.kappa_I_cm2_g if config.kappa_ext_cm2_g is None else config.kappa_ext_cm2_g
     if not np.isfinite(kappa_ext) or kappa_ext < 0.0:
         raise ValueError("kappa_ext_cm2_g must be finite and non-negative")
+    kappa_P_ext = (
+        config.kappa_P_cm2_g
+        if config.kappa_P_ext_cm2_g is None
+        else config.kappa_P_ext_cm2_g
+    )
+    if not np.isfinite(kappa_P_ext) or kappa_P_ext < 0.0:
+        raise ValueError("kappa_P_ext_cm2_g must be finite and non-negative")
+    if mode == "linear_rt" and kappa_P_ext * p0 * config.f_align > kappa_ext:
+        raise ValueError(
+            "linear_rt requires kappa_P_ext_cm2_g*p0*f_align <= "
+            "kappa_ext_cm2_g so both normal-mode extinction coefficients "
+            "remain non-negative"
+        )
     return mode
+
+
+_PREPARED_CONTEXT_CONFIG_FIELDS = (
+    "quick_test",
+    "nx",
+    "ny",
+    "n_los",
+    "quick_nx",
+    "quick_ny",
+    "quick_n_los",
+    "map_half_size_au",
+    "los_half_size_au",
+    "polaris_center_sampling",
+    "density_model",
+    "density_inner_radius_au",
+    "density_outer_radius_au",
+    "density_floor",
+    "density_stellar_mass_msun",
+    "density_infall_rate_msun_per_year",
+    "density_centrifugal_radius_au",
+    "density_cavity_enabled",
+    "density_cavity_factor",
+    "density_cavity_xi",
+    "density_cavity_z0_au",
+    "density_flatten_reference_number_cm3",
+    "density_flatten_reference_radius_au",
+    "density_flatten_power_index",
+    "density_flatten_factor_index",
+    "density_flatten_mean_molecular_weight",
+    "density_inclination_deg",
+    "density_position_angle_deg",
+    "density_viewing_angle_deg",
+    "inclination_deg",
+    "position_angle_deg",
+    "viewing_angle_deg",
+    "temperature_profile",
+    "temperature_reference_k",
+    "temperature_reference_radius_au",
+    "temperature_power_law_index",
+    "dust_temperature_k",
+)
+
+
+def _prepared_context_signature(config: ModelConfig) -> tuple:
+    """Return the immutable-science signature required by a prepared context."""
+    values = tuple(getattr(config, name) for name in _PREPARED_CONTEXT_CONFIG_FIELDS)
+    # The resolved frequency catches changes through either wavelength or
+    # frequency while treating scientifically identical pairs identically.
+    return values + (
+        resolve_observing_frequency_hz(config),
+        config.temperature_cube is None,
+    )
+
+
+def _read_only(array: np.ndarray) -> np.ndarray:
+    """Mark a newly prepared array read-only and return it."""
+    result = np.asarray(array)
+    result.setflags(write=False)
+    return result
+
+
+def prepare_polarization_context(
+    config: ModelConfig,
+    temperature_cube: Optional[np.ndarray] = None,
+    include_thermal: bool = True,
+) -> PreparedPolarizationContext:
+    """Precompute parameter-invariant grids, density, and thermal weights.
+
+    This is an explicit cache intended for repeated MCMC evaluations.  It does
+    not cache the magnetic field, its coordinate-dependent geometry, Stokes
+    emissivities, RT propagation, postprocessing, or likelihood products.
+    Those remain recomputed for every parameter vector.
+    """
+    _validate_transfer_config(config)
+    if config.temperature_cube is not None:
+        raise ValueError(
+            "for an explicit prepared snapshot, pass temperature_cube to "
+            "prepare_polarization_context() and leave config.temperature_cube=None"
+        )
+    x_sky, y_sky, z_los, x_model, y_model, z_model = build_observer_grid(config)
+    x_density, y_density, z_density = build_density_coordinates(
+        x_sky, y_sky, z_los, config
+    )
+    # Preserve the production density dtype exactly.  Promoting this cached
+    # array would alter the historical density-weighted accumulation by a few
+    # floating-point ulps even though the stored values are identical.
+    rho = total_density(x_density, y_density, z_density, config)
+    matrix = rotation_matrix(
+        config.inclination_deg,
+        config.position_angle_deg,
+        config.viewing_angle_deg,
+    )
+    bnu = None
+    if include_thermal:
+        radius_au = np.sqrt(x_model*x_model + y_model*y_model + z_model*z_model)
+        temperature = _temperature_on_grid(
+            config, rho.shape, temperature_cube, radius_au=radius_au
+        )
+        bnu = planck_nu(resolve_observing_frequency_hz(config), temperature)
+    ds_au = (
+        float(z_los[1] - z_los[0])
+        if z_los.size > 1
+        else 2.0*float(config.los_half_size_au)
+    )
+    return PreparedPolarizationContext(
+        signature=_prepared_context_signature(config),
+        x_sky=_read_only(x_sky),
+        y_sky=_read_only(y_sky),
+        z_los=_read_only(z_los),
+        x_model=_read_only(x_model),
+        y_model=_read_only(y_model),
+        z_model=_read_only(z_model),
+        rho=_read_only(rho),
+        valid_density=_read_only(np.isfinite(rho) & (rho > 0.0)),
+        observer_matrix=_read_only(matrix),
+        bnu=None if bnu is None else _read_only(bnu),
+        ds_au=ds_au,
+    )
+
+
+def _validate_prepared_context(
+    config: ModelConfig,
+    context: PreparedPolarizationContext,
+) -> None:
+    if not isinstance(context, PreparedPolarizationContext):
+        raise TypeError("prepared_context must be a PreparedPolarizationContext")
+    if context.signature != _prepared_context_signature(config):
+        raise ValueError(
+            "prepared_context is stale for this grid, observer, density, "
+            "temperature, or wavelength configuration"
+        )
+
+
+def _density_weighted_emissivity(
+    rho: np.ndarray,
+    p0: float,
+    inclination_weight: np.ndarray,
+    cos_2psi: np.ndarray,
+    sin_2psi: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the historical density-weighted local Stokes approximation.
+
+    No temperature, opacity, alignment, or extinction term is introduced here:
+
+        j_I = rho
+        j_Q = p0*rho*sin(gamma)^2*cos(2*chi_E)
+        j_U = p0*rho*sin(gamma)^2*sin(2*chi_E)
+
+    Keeping this calculation in its own helper prevents later RT changes from
+    silently changing the historical baseline.
+    """
+    # Preserve the historical arithmetic order and native rho/angle dtypes for
+    # Q/U; the caller performs the same float64 promotion used before this
+    # helper was introduced. I was historically promoted immediately.
+    density = np.asarray(rho)
+    polarized = p0 * density * inclination_weight
+    return density.astype(np.float64), polarized * cos_2psi, polarized * sin_2psi
+
+
+def _thermal_stokes_emissivity(
+    rho: np.ndarray,
+    Bnu: np.ndarray,
+    kappa_I_cm2_g: float,
+    kappa_P_cm2_g: float,
+    p0: float,
+    f_align: float,
+    inclination_weight: np.ndarray,
+    cos_2psi: np.ndarray,
+    sin_2psi: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the optically thin thermal source vector per unit path length.
+
+    The implemented equations are
+
+        j_I = rho_d*kappa_I*B_nu(T_d)
+        j_Q = rho_d*kappa_P*B_nu(T_d)*p0*f_align*sin(gamma)^2*cos(2*chi_E)
+        j_U = rho_d*kappa_P*B_nu(T_d)*p0*f_align*sin(gamma)^2*sin(2*chi_E).
+
+    ``inclination_weight`` is the existing sin(gamma)^2 convention and the
+    double-angle arrays retain the existing POLARIS thermal-E-vector signs.
+    """
+    common = np.asarray(rho, dtype=np.float64) * np.asarray(Bnu, dtype=np.float64)
+    jI = common * kappa_I_cm2_g
+    jP = common * kappa_P_cm2_g * p0 * f_align * inclination_weight
+    return jI, jP * cos_2psi, jP * sin_2psi
+
+
+def _integrate_optically_thin(
+    jI: np.ndarray,
+    jQ: np.ndarray,
+    jU: np.ndarray,
+    ds: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Integrate an additive source vector along the final array axis."""
+    return (
+        np.sum(jI, axis=-1, dtype=np.float64) * ds,
+        np.sum(jQ, axis=-1, dtype=np.float64) * ds,
+        np.sum(jU, axis=-1, dtype=np.float64) * ds,
+    )
 
 
 def _integrate_scalar_transfer(
@@ -766,6 +1017,194 @@ def _integrate_scalar_transfer(
         Q = Q * transmission + jQ[:, :, index] * source_factor
         U = U * transmission + jU[:, :, index] * source_factor
     return I, Q, U
+
+
+def _solve_constant_source_mode(
+    value: np.ndarray,
+    source: np.ndarray,
+    alpha: np.ndarray,
+    ds_cm: float,
+    _validated: bool = False,
+) -> np.ndarray:
+    """Solve ``dX/ds = source - alpha*X`` across one homogeneous cell.
+
+    For constant coefficients the exact update is
+
+        X_out = X_in*exp(-alpha*ds)
+              + source*(1-exp(-alpha*ds))/alpha.
+
+    The ``alpha -> 0`` limit is evaluated as ``X_out=X_in+source*ds``.
+    Optical depths are capped only in the exponential evaluation to avoid
+    floating-point underflow; the physically correct thick-limit source
+    factor remains ``1/alpha``.
+    """
+    alpha = np.asarray(alpha, dtype=np.float64)
+    if not _validated and np.any(alpha < 0.0):
+        raise ValueError("normal-mode extinction coefficients must be non-negative")
+    tau = alpha * float(ds_cm)
+    transmission = np.exp(-np.minimum(tau, 700.0))
+    source_factor = np.empty_like(alpha)
+    nonzero = alpha > 0.0
+    source_factor[nonzero] = -np.expm1(-tau[nonzero]) / alpha[nonzero]
+    source_factor[~nonzero] = float(ds_cm)
+    return value * transmission + source * source_factor
+
+
+def _propagate_linear_dichroic_cell(
+    I: np.ndarray,
+    Q: np.ndarray,
+    U: np.ndarray,
+    jI: np.ndarray,
+    jQ: np.ndarray,
+    jU: np.ndarray,
+    alpha_I: np.ndarray,
+    alpha_P: np.ndarray,
+    cos_2psi: np.ndarray,
+    sin_2psi: np.ndarray,
+    ds_cm: float,
+    _validated: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Propagate I/Q/U exactly through one linearly dichroic cell.
+
+    This is the linear-polarization subset of the POLARIS transfer equation:
+
+        d/ds [I,Q,U]^T = [jI,jQ,jU]^T - K [I,Q,U]^T,
+
+        K = [[alpha_I, alpha_P*c, alpha_P*s],
+             [alpha_P*c, alpha_I, 0],
+             [alpha_P*s, 0, alpha_I]],
+
+    where ``c=cos(2*chi_E)`` and ``s=sin(2*chi_E)`` use the existing detector
+    convention. Rotate into the cell's local polarization basis,
+
+        Q_parallel = c*Q + s*U,
+        U_perp     = -s*Q + c*U.
+
+    The independent normal modes are then
+
+        d(I+Q_parallel)/ds = (jI+jQ_parallel)
+                             - (alpha_I+alpha_P)*(I+Q_parallel),
+        d(I-Q_parallel)/ds = (jI-jQ_parallel)
+                             - (alpha_I-alpha_P)*(I-Q_parallel),
+        dU_perp/ds         = jU_perp - alpha_I*U_perp.
+
+    Each scalar equation is advanced analytically, avoiding a general matrix
+    ODE solver inside MCMC. Stokes V, circular conversion, and scattering are
+    deliberately outside this approximation.
+    """
+    c = np.asarray(cos_2psi, dtype=np.float64)
+    s = np.asarray(sin_2psi, dtype=np.float64)
+    alpha_I = np.asarray(alpha_I, dtype=np.float64)
+    alpha_P = np.asarray(alpha_P, dtype=np.float64)
+    if not _validated and (np.any(alpha_P < 0.0) or np.any(alpha_P > alpha_I)):
+        raise ValueError("linear dichroism requires 0 <= alpha_P <= alpha_I")
+
+    q_parallel = c * Q + s * U
+    u_perp = -s * Q + c * U
+    j_parallel = c * jQ + s * jU
+    j_perp = -s * jQ + c * jU
+
+    mode_plus = _solve_constant_source_mode(
+        I + q_parallel, jI + j_parallel, alpha_I + alpha_P, ds_cm,
+        _validated=_validated,
+    )
+    mode_minus = _solve_constant_source_mode(
+        I - q_parallel, jI - j_parallel, alpha_I - alpha_P, ds_cm,
+        _validated=_validated,
+    )
+    u_perp = _solve_constant_source_mode(
+        u_perp, j_perp, alpha_I, ds_cm, _validated=_validated
+    )
+
+    I_out = 0.5 * (mode_plus + mode_minus)
+    q_parallel_out = 0.5 * (mode_plus - mode_minus)
+    Q_out = c * q_parallel_out - s * u_perp
+    U_out = s * q_parallel_out + c * u_perp
+    return I_out, Q_out, U_out
+
+
+def _integrate_linear_dichroic_transfer(
+    jI: np.ndarray,
+    jQ: np.ndarray,
+    jU: np.ndarray,
+    rho: np.ndarray,
+    inclination_weight: np.ndarray,
+    cos_2psi: np.ndarray,
+    sin_2psi: np.ndarray,
+    kappa_ext_cm2_g: float,
+    kappa_P_ext_cm2_g: float,
+    p0: float,
+    f_align: float,
+    ds_cm: float,
+    return_history: bool = False,
+) -> Tuple[np.ndarray, ...]:
+    """Integrate the analytic linear-dichroic update from far to near side.
+
+    Per cell,
+
+        alpha_I = rho_d*kappa_ext,
+        alpha_P = rho_d*kappa_P_ext*p0*f_align*sin(gamma)^2.
+
+    The LOS is the final array axis and retains the existing negative-z to
+    positive-z ordering. When requested, history has shape
+    ``leading_shape + (n_los, 3)`` and stores cumulative I/Q/U.
+    """
+    leading_shape = jI.shape[:-1]
+    I = np.zeros(leading_shape, dtype=np.float64)
+    Q = np.zeros(leading_shape, dtype=np.float64)
+    U = np.zeros(leading_shape, dtype=np.float64)
+    history = None
+    if return_history:
+        history = np.empty(leading_shape + (jI.shape[-1], 3), dtype=np.float64)
+
+    for index in range(jI.shape[-1]):
+        local_rho = np.asarray(rho[..., index], dtype=np.float64)
+        local_weight = np.asarray(inclination_weight[..., index], dtype=np.float64)
+        alpha_I = local_rho * kappa_ext_cm2_g
+        alpha_P = local_rho * kappa_P_ext_cm2_g * p0 * f_align * local_weight
+        if np.any(alpha_I < 0.0) or np.any(alpha_P < 0.0) or np.any(alpha_P > alpha_I):
+            raise ValueError(
+                "linear dichroism requires non-negative extinction and "
+                "0 <= alpha_P <= alpha_I"
+            )
+        I, Q, U = _propagate_linear_dichroic_cell(
+            I,
+            Q,
+            U,
+            np.asarray(jI[..., index], dtype=np.float64),
+            np.asarray(jQ[..., index], dtype=np.float64),
+            np.asarray(jU[..., index], dtype=np.float64),
+            alpha_I,
+            alpha_P,
+            np.asarray(cos_2psi[..., index], dtype=np.float64),
+            np.asarray(sin_2psi[..., index], dtype=np.float64),
+            ds_cm,
+            _validated=True,
+        )
+        if history is not None:
+            history[..., index, 0] = I
+            history[..., index, 1] = Q
+            history[..., index, 2] = U
+
+    if history is None:
+        return I, Q, U
+    return I, Q, U, history
+
+
+@lru_cache(maxsize=16)
+def _cached_gaussian_beam_kernel(
+    sigma_x_pixels: float,
+    sigma_y_pixels: float,
+    theta_rad: float,
+):
+    """Build each immutable Gaussian beam kernel once per worker process."""
+    from astropy.convolution import Gaussian2DKernel
+
+    return Gaussian2DKernel(
+        x_stddev=sigma_x_pixels,
+        y_stddev=sigma_y_pixels,
+        theta=theta_rad,
+    )
 
 
 def postprocess_stokes_maps(
@@ -831,7 +1270,7 @@ def postprocess_stokes_maps(
     def convolve_maps(
         values: Tuple[np.ndarray, np.ndarray, np.ndarray]
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        from astropy.convolution import Gaussian2DKernel, convolve_fft
+        from astropy.convolution import convolve_fft
 
         sx = config.beam_sigma_x_pixels
         sy = config.beam_sigma_y_pixels
@@ -841,10 +1280,10 @@ def postprocess_stokes_maps(
             sy = sx
         if sx is None or sy is None or sx <= 0.0 or sy <= 0.0:
             raise ValueError("beam sigma values must be positive when beam convolution is enabled")
-        kernel = Gaussian2DKernel(
-            x_stddev=float(sx),
-            y_stddev=float(sy),
-            theta=np.deg2rad(config.beam_position_angle_deg),
+        kernel = _cached_gaussian_beam_kernel(
+            float(sx),
+            float(sy),
+            float(np.deg2rad(config.beam_position_angle_deg)),
         )
         return tuple(convolve_fft(value, kernel) for value in values)
 
@@ -877,8 +1316,10 @@ def compute_polarization_maps(
     config: ModelConfig,
     temperature_cube: Optional[np.ndarray] = None,
     return_stages: bool = False,
+    prepared_context: Optional[PreparedPolarizationContext] = None,
+    verbose: bool = True,
 ) -> Tuple[np.ndarray, ...] | dict:
-    """Create Stokes maps using historical, thin, or scalar transfer.
+    """Create Stokes maps using historical, thin, scalar, or linear transfer.
 
     POLARIS convention used here: observer-frame +z is the ray direction
     toward the observer; Q/U encode the thermal E-vector. Therefore
@@ -886,30 +1327,56 @@ def compute_polarization_maps(
     emissivities are integrated before any image operation or PA calculation.
     """
     transfer_mode = _validate_transfer_config(config)
-    print("Building observer-frame grid...")
-    x_sky, y_sky, z_los, x_model, y_model, z_model = build_observer_grid(config)
+    if prepared_context is None:
+        if verbose:
+            print("Building observer-frame grid...")
+        x_sky, y_sky, z_los, x_model, y_model, z_model = build_observer_grid(config)
 
-    print("Evaluating density and magnetic field in the model frame...")
-    x_density, y_density, z_density = build_density_coordinates(
-        x_sky, y_sky, z_los, config
-    )
-    rho = total_density(x_density, y_density, z_density, config)
+        if verbose:
+            print("Evaluating density and magnetic field in the model frame...")
+        x_density, y_density, z_density = build_density_coordinates(
+            x_sky, y_sky, z_los, config
+        )
+        rho = total_density(x_density, y_density, z_density, config)
+        valid_density = np.isfinite(rho) & (rho > 0.0)
+        matrix = rotation_matrix(
+            config.inclination_deg,
+            config.position_angle_deg,
+            config.viewing_angle_deg,
+        )
+    else:
+        if temperature_cube is not None:
+            raise ValueError(
+                "temperature_cube must be supplied when preparing the context, "
+                "not when reusing it"
+            )
+        _validate_prepared_context(config, prepared_context)
+        if verbose:
+            print("Reusing prepared observer grid, density, and thermal weights...")
+        x_sky = prepared_context.x_sky
+        y_sky = prepared_context.y_sky
+        z_los = prepared_context.z_los
+        x_model = prepared_context.x_model
+        y_model = prepared_context.y_model
+        z_model = prepared_context.z_model
+        rho = prepared_context.rho
+        valid_density = prepared_context.valid_density
+        matrix = prepared_context.observer_matrix
+
+    if verbose:
+        print("Evaluating magnetic field in the model frame...")
     Bx_model, By_model, Bz_model = evaluate_magnetic_field((x_model, y_model, z_model), config)
 
-    print("Rotating magnetic-field vectors into the observer frame...")
-    matrix = rotation_matrix(
-        config.inclination_deg,
-        config.position_angle_deg,
-        config.viewing_angle_deg,
-    )
+    if verbose:
+        print("Rotating magnetic-field vectors into the observer frame...")
     Bx_obs, By_obs, Bz_obs = rotate_vectors(Bx_model, By_model, Bz_model, matrix)
 
     Bmag = np.sqrt(Bx_obs * Bx_obs + By_obs * By_obs + Bz_obs * Bz_obs)
-    valid_density = np.isfinite(rho) & (rho > 0.0)
     valid_field = np.isfinite(Bmag) & (Bmag > 0.0)
     valid = valid_density & valid_field
-    print(f"density min/max: {np.nanmin(rho):.3e}/{np.nanmax(rho):.3e}")
-    print(f"Bmag min/max: {np.nanmin(Bmag):.3e}/{np.nanmax(Bmag):.3e}")
+    if verbose:
+        print(f"density min/max: {np.nanmin(rho):.3e}/{np.nanmax(rho):.3e}")
+        print(f"Bmag min/max: {np.nanmin(Bmag):.3e}/{np.nanmax(Bmag):.3e}")
 
     bx = np.zeros_like(Bx_obs, dtype=np.float32)
     by = np.zeros_like(By_obs, dtype=np.float32)
@@ -940,24 +1407,34 @@ def compute_polarization_maps(
     p0 = config.intrinsic_polarization_fraction if config.p0 is None else config.p0
     if transfer_mode == "density_weighted":
         # Exact historical model, retained as a baseline for diagnostics.
-        jI = rho.astype(np.float64)
-        jQ = p0 * rho * weighting * cos_2psi
-        jU = p0 * rho * weighting * sin_2psi
+        jI, jQ, jU = _density_weighted_emissivity(
+            rho, p0, weighting, cos_2psi, sin_2psi
+        )
         path_unit_cm = 1.0
     else:
-        radius_au = np.sqrt(x_model*x_model + y_model*y_model + z_model*z_model)
-        temperature = _temperature_on_grid(
-            config, rho.shape, temperature_cube, radius_au=radius_au
+        if prepared_context is None:
+            radius_au = np.sqrt(x_model*x_model + y_model*y_model + z_model*z_model)
+            temperature = _temperature_on_grid(
+                config, rho.shape, temperature_cube, radius_au=radius_au
+            )
+            Bnu = planck_nu(resolve_observing_frequency_hz(config), temperature)
+        else:
+            if prepared_context.bnu is None:
+                raise ValueError(
+                    "prepared_context does not include thermal/Planck weights"
+                )
+            Bnu = prepared_context.bnu
+        jI, jQ, jU = _thermal_stokes_emissivity(
+            rho,
+            Bnu,
+            config.kappa_I_cm2_g,
+            config.kappa_P_cm2_g,
+            p0,
+            config.f_align,
+            weighting,
+            cos_2psi,
+            sin_2psi,
         )
-        Bnu = planck_nu(resolve_observing_frequency_hz(config), temperature)
-        # kappa_P is the configurable polarized opacity scale; p0 and f_align
-        # remain explicit dimensionless efficiencies so all requested controls
-        # are active and their roles are unambiguous.
-        common = rho.astype(np.float64) * Bnu
-        jI = common * config.kappa_I_cm2_g
-        jP = common * config.kappa_P_cm2_g * p0 * config.f_align * weighting
-        jQ = jP * cos_2psi
-        jU = jP * sin_2psi
         path_unit_cm = AU_IN_CM
 
     # Keep invalid voxels from propagating into the final maps.
@@ -967,16 +1444,46 @@ def compute_polarization_maps(
     jQ = np.where(valid, jQ, 0.0).astype(np.float64)
     jU = np.where(valid, jU, 0.0).astype(np.float64)
 
-    ds_au = float(z_los[1] - z_los[0]) if z_los.size > 1 else 2.0 * config.los_half_size_au
+    ds_au = (
+        prepared_context.ds_au
+        if prepared_context is not None
+        else (
+            float(z_los[1] - z_los[0])
+            if z_los.size > 1
+            else 2.0*config.los_half_size_au
+        )
+    )
     ds = ds_au * path_unit_cm
-    los_axis = 2
     if transfer_mode == "scalar":
         kappa_ext = config.kappa_I_cm2_g if config.kappa_ext_cm2_g is None else config.kappa_ext_cm2_g
         I, Q, U = _integrate_scalar_transfer(jI, jQ, jU, rho, kappa_ext, ds)
+    elif transfer_mode == "linear_rt":
+        kappa_ext = (
+            config.kappa_I_cm2_g
+            if config.kappa_ext_cm2_g is None
+            else config.kappa_ext_cm2_g
+        )
+        kappa_P_ext = (
+            config.kappa_P_cm2_g
+            if config.kappa_P_ext_cm2_g is None
+            else config.kappa_P_ext_cm2_g
+        )
+        I, Q, U = _integrate_linear_dichroic_transfer(
+            jI,
+            jQ,
+            jU,
+            rho,
+            weighting,
+            cos_2psi,
+            sin_2psi,
+            kappa_ext,
+            kappa_P_ext,
+            p0,
+            config.f_align,
+            ds,
+        )
     else:
-        I = np.sum(jI, axis=los_axis, dtype=np.float64) * ds
-        Q = np.sum(jQ, axis=los_axis, dtype=np.float64) * ds
-        U = np.sum(jU, axis=los_axis, dtype=np.float64) * ds
+        I, Q, U = _integrate_optically_thin(jI, jQ, jU, ds)
 
     # Stage ordering is deliberate: integrate first; rotate/resize/convolve
     # I,Q,U second; only then derive P, fraction, and PA.
@@ -1637,22 +2144,27 @@ def trace_dw_ray(
 
     if transfer_mode == "density_weighted":
         temperature = np.full(rho.shape, np.nan, dtype=np.float64)
-        jI = rho
-        jQ = p0 * rho * weighting * cos_2psi
-        jU = p0 * rho * weighting * sin_2psi
+        jI, jQ, jU = _density_weighted_emissivity(
+            rho, p0, weighting, cos_2psi, sin_2psi
+        )
         path_unit_cm = 1.0
     else:
         radius_au = np.sqrt(x_model*x_model + y_model*y_model + z_model*z_model)
         temperature = _temperature_on_grid(
             config, rho.shape, temperature_cube, radius_au=radius_au
         )
-        common = rho * planck_nu(resolve_observing_frequency_hz(config), temperature)
-        jI = common * config.kappa_I_cm2_g
-        polarized = (
-            common * config.kappa_P_cm2_g * p0 * config.f_align * weighting
+        Bnu = planck_nu(resolve_observing_frequency_hz(config), temperature)
+        jI, jQ, jU = _thermal_stokes_emissivity(
+            rho,
+            Bnu,
+            config.kappa_I_cm2_g,
+            config.kappa_P_cm2_g,
+            p0,
+            config.f_align,
+            weighting,
+            cos_2psi,
+            sin_2psi,
         )
-        jQ = polarized * cos_2psi
-        jU = polarized * sin_2psi
         path_unit_cm = AU_IN_CM
     jI = np.where(valid_density, jI, 0.0)
     jQ = np.where(valid, jQ, 0.0)
@@ -1666,12 +2178,12 @@ def trace_dw_ray(
     ray_jI = np.asarray(jI[ix, iy], dtype=np.float64)
     ray_jQ = np.asarray(jQ[ix, iy], dtype=np.float64)
     ray_jU = np.asarray(jU[ix, iy], dtype=np.float64)
-    if transfer_mode != "scalar":
+    if transfer_mode not in {"scalar", "linear_rt"}:
         dI, dQ, dU = ray_jI*ds, ray_jQ*ds, ray_jU*ds
         cumulative_I = np.cumsum(dI)
         cumulative_Q = np.cumsum(dQ)
         cumulative_U = np.cumsum(dU)
-    else:
+    elif transfer_mode == "scalar":
         kappa_ext = (
             config.kappa_I_cm2_g if config.kappa_ext_cm2_g is None
             else config.kappa_ext_cm2_g
@@ -1695,6 +2207,43 @@ def trace_dw_ray(
             ) * source_factor
             dI[index], dQ[index], dU[index] = state - previous
             cumulative_I[index], cumulative_Q[index], cumulative_U[index] = state
+    else:
+        kappa_ext = (
+            config.kappa_I_cm2_g
+            if config.kappa_ext_cm2_g is None
+            else config.kappa_ext_cm2_g
+        )
+        kappa_P_ext = (
+            config.kappa_P_cm2_g
+            if config.kappa_P_ext_cm2_g is None
+            else config.kappa_P_ext_cm2_g
+        )
+        _, _, _, history = _integrate_linear_dichroic_transfer(
+            ray_jI,
+            ray_jQ,
+            ray_jU,
+            rho[ix, iy],
+            weighting[ix, iy],
+            cos_2psi[ix, iy],
+            sin_2psi[ix, iy],
+            kappa_ext,
+            kappa_P_ext,
+            p0,
+            config.f_align,
+            ds,
+            return_history=True,
+        )
+        cumulative_I = history[..., 0]
+        cumulative_Q = history[..., 1]
+        cumulative_U = history[..., 2]
+        previous = np.vstack(
+            [
+                np.zeros(3, dtype=np.float64),
+                history[:-1],
+            ]
+        )
+        increments = history - previous
+        dI, dQ, dU = increments[:, 0], increments[:, 1], increments[:, 2]
 
     misalignment = np.deg2rad(float(config.misalignment_angle_deg))
     z_poloidal = (
@@ -1828,7 +2377,9 @@ def compare_density_and_transfer_models(
         f"concentrated={report['large_pa_differences_concentrated_at_qu_near_zero']}"
     )
 
-    fig, axes = plt.subplots(2, 7, figsize=(22, 7), constrained_layout=True)
+    fig, axes = astro_subplots(
+        2, 7, preset="double-column", figsize=(22, 7), layout="constrained"
+    )
     rows = (
         ("Density weighted", I0, Q0, U0, P0, f0, PA0),
         (target_mode.title(), I1, Q1, U1, P1, f1, PA1),
@@ -1839,8 +2390,16 @@ def compare_density_and_transfer_models(
         for column, (label, values) in enumerate(zip(labels, maps)):
             cmap = "twilight" if label.startswith("PA") else ("coolwarm" if label in {"Q", "U"} else "inferno")
             plotted = np.rad2deg(values) if label.startswith("PA") else values
-            image = axes[row_index, column].imshow(plotted.T, origin="lower", cmap=cmap, aspect="equal")
-            axes[row_index, column].set_title(f"{row_name}: {label}")
+            image = plot_stokes_product(
+                axes[row_index, column],
+                plotted.T,
+                product="PA_B" if label.startswith("PA") else label,
+                unit="deg" if label.startswith("PA") else None,
+                cmap=cmap,
+                colorbar=False,
+                aspect="equal",
+            )
+            axes[row_index, column].set_title(f"{row_name}: {label}", fontsize=8)
             fig.colorbar(image, ax=axes[row_index, column], shrink=0.75)
     axes[0, 6].axis("off")
     diff_image = axes[1, 6].imshow(np.rad2deg(delta_pa).T, origin="lower", cmap="twilight", vmin=-90, vmax=90, aspect="equal")
@@ -1849,8 +2408,7 @@ def compare_density_and_transfer_models(
     if output_path is not None:
         output_path = Path(output_path).expanduser()
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(output_path, dpi=180)
-        plt.close(fig)
+        save_figure(fig, output_path, publication=True, close=True)
         report["plot_path"] = str(output_path)
     else:
         report["figure"] = fig
@@ -1860,17 +2418,17 @@ def compare_density_and_transfer_models(
 def plot_polarization_map(I: np.ndarray, Q: np.ndarray, U: np.ndarray, PA_B: np.ndarray, x_sky: np.ndarray, y_sky: np.ndarray, config: ModelConfig, output_path: Path) -> None:
     """Plot the final polarization map with line-segment overlays."""
     I_norm = I / (np.nanmax(I) + 1e-30)
-    def edge_limits(axis: np.ndarray, half_size: float) -> Tuple[float, float]:
-        if axis.size == 1:
-            return -float(half_size), float(half_size)
-        spacing = float(np.median(np.diff(axis)))
-        return float(axis[0] - 0.5 * spacing), float(axis[-1] + 0.5 * spacing)
+    if x_sky.size == 1 or y_sky.size == 1:
+        extent = [
+            -float(config.map_half_size_au), float(config.map_half_size_au),
+            -float(config.map_half_size_au), float(config.map_half_size_au),
+        ]
+    else:
+        extent = image_extent(x_sky, y_sky)
 
-    x_edges = edge_limits(x_sky, config.map_half_size_au)
-    y_edges = edge_limits(y_sky, config.map_half_size_au)
-    extent = [x_edges[0], x_edges[1], y_edges[0], y_edges[1]]
-
-    fig, ax = plt.subplots(figsize=(7, 7), dpi=150)
+    fig, ax = astro_subplots(
+        preset="quick-look", figsize=(7, 7), layout="tight"
+    )
     img = ax.imshow(
         I_norm.T,
         origin="lower",
@@ -1907,20 +2465,19 @@ def plot_polarization_map(I: np.ndarray, Q: np.ndarray, U: np.ndarray, PA_B: np.
     mask_plot &= (np.abs(x_plot) <= plot_half_size) & (np.abs(y_plot) <= plot_half_size)
 
     segment_length = max(1e-6, config.vector_scale * 0.01 * (x_sky[-1] - x_sky[0]))
-    for i in range(x_plot.shape[0]):
-        for j in range(x_plot.shape[1]):
-            if not mask_plot[i, j]:
-                continue
-            angle = pa_plot[i, j]
-            dx = 0.5 * segment_length * np.cos(angle)
-            dy = 0.5 * segment_length * np.sin(angle)
-            ax.plot(
-                [x_plot[i, j] - dx, x_plot[i, j] + dx],
-                [y_plot[i, j] - dy, y_plot[i, j] + dy],
-                color="white",
-                linewidth=0.6,
-                alpha=0.9,
-            )
+    plot_polarization_vectors(
+        ax,
+        pa_plot,
+        x=x_plot,
+        y=y_plot,
+        length=0.5 * segment_length,
+        stride=1,
+        mask=mask_plot,
+        unit="rad",
+        color="white",
+        linewidth=0.6,
+        alpha=0.9,
+    )
 
     model_name = config.magnetic_field_model.strip().lower()
     is_aligned = model_name.endswith("_aligned")
@@ -1948,16 +2505,15 @@ def plot_polarization_map(I: np.ndarray, Q: np.ndarray, U: np.ndarray, PA_B: np.
     ax.set_title(
         f"i={config.inclination_deg:.0f}°, PA={config.position_angle_deg:.0f}°, "
         f"view={config.viewing_angle_deg:g}°\n"
-        f"{model_description}, display ±{plot_half_size:g} au"
+        f"{model_description}\n"
+        f"display ±{plot_half_size:g} au"
     )
     ax.set_xlabel("x_sky [au]")
     ax.set_ylabel("y_sky [au]")
     ax.set_aspect("equal")
     ax.set_xlim(-plot_half_size, plot_half_size)
     ax.set_ylim(-plot_half_size, plot_half_size)
-    fig.tight_layout()
-    fig.savefig(output_path, dpi=200)
-    plt.close(fig)
+    save_figure(fig, output_path, publication=True, close=True)
 
 
 def save_outputs(I: np.ndarray, Q: np.ndarray, U: np.ndarray, P: np.ndarray, polarization_fraction: np.ndarray, PA_E: np.ndarray, PA_B: np.ndarray, x_sky: np.ndarray, y_sky: np.ndarray, config: ModelConfig) -> Tuple[Path, Path]:
@@ -2069,6 +2625,10 @@ def save_outputs(I: np.ndarray, Q: np.ndarray, U: np.ndarray, P: np.ndarray, pol
         kappa_ext_cm2_g=np.float64(
             config.kappa_I_cm2_g if config.kappa_ext_cm2_g is None
             else config.kappa_ext_cm2_g
+        ),
+        kappa_P_ext_cm2_g=np.float64(
+            config.kappa_P_cm2_g if config.kappa_P_ext_cm2_g is None
+            else config.kappa_P_ext_cm2_g
         ),
         p0=np.float64(
             config.intrinsic_polarization_fraction if config.p0 is None else config.p0

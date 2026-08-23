@@ -1,10 +1,46 @@
+# Operating-system and editor metadata
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Python bytecode, caches, environments, and build products
 __pycache__/
 *.py[cod]
-.DS_Store
-.ipynb_checkpoints/
+*$py.class
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
 .venv/
-Bfield_DensityWeight_Output/
-*.egg-info/
+venv/
 build/
 dist/
+*.egg-info/
+
+# Logs and transient local work
+*.log
+logs/
+tmp/
+
+# Generated workflow outputs
+Bfield_DensityWeight_Output/
+Local_MCMC_Output/
+outputs/
+
+# Known regenerated diagnostic products. Reference exports in diagnostics/
+# remain visible because tests and comparisons depend on them.
+diagnostics/hops370_fixed_run/output/
+diagnostics/hops370_sampling_comparison_maps.npz
+diagnostics/hops370_sampling_report.json
+
+# MCMC products if a run is pointed outside the standard output directories
+Backend_*.h5
+config_*_local.json
+mcmc_BestFit_results_*.txt
+mcmc_Sample_Chain_*.txt

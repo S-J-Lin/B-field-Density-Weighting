@@ -16,3 +16,6 @@ dependencies = [
 
 [tool.setuptools]
 py-modules = ["package_Bfield", "package_Bfield_DensityWeight"]
+
+[tool.setuptools.packages.find]
+include = ["astroplot*"]
